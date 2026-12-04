@@ -236,12 +236,13 @@ except (TypeError, ValueError):
     TAI_UTC_OFFSET_S = 0
 
 # ── MODE TRANCHE (chantier latence sous-trame, cf. patch mxl-planar-slices) ─────────────────
-# slice_mode=true → la trame RENDUE (déjà complète : le rendu mire est instantané) est émise
-# PAR BANDES avec commit progressif (validSlices=1..N, pattern delay _emit_frame_sliced) →
-# l'aval slice-aware démarre sur la 1ʳᵉ bande. Gain propre faible ici — c'est de la COHÉRENCE
-# de chaîne (une mire tranchée exerce le chemin sous-trame de bout en bout). L'audio, le
-# timing flash/bip et le media_ts sont STRICTEMENT inchangés (instrument de mesure A/V).
-# slice_mode absent/False → comportement octet-identique à l'historique.
+# slice_mode=true → the frame is published BAND BY BAND (validSlices=1..N) and a slice-aware
+# reader starts on the first band. Up to 0.24.9 the whole frame was drawn first, then the N
+# commits went out in one burst: band 1 became readable with band N, 5.2 ms after the slot
+# (measured 2026-12-04, 1080p50), and downstream gained nothing. Since 0.24.10 the frame is
+# drawn into a staging buffer BEFORE its slot (_publish): at the slot only copies and commits
+# remain, band 1 is out in microseconds. Audio, flash/beep timing and grain indexes unchanged
+# (A/V measuring instrument).
 SLICE_MODE  = _as_bool(CONFIG.get("slice_mode"), default=False)
 SLICE_LINES = max(1, int(CONFIG.get("slice_lines") or 36))
 _SLICE_TARGET = max(1, 1080 // SLICE_LINES)
@@ -294,14 +295,26 @@ def _out_slice_h(oh, ch=1):
 V_SLICE_H = _out_slice_h(HEIGHT, _CH) if (SLICE_MODE and not INTERLACED) else 0
 _V_TOTAL_SLICES = (HEIGHT // V_SLICE_H) if V_SLICE_H else 1
 
-def _commit_sliced(w, gi):
-    """MODE TRANCHE — le rendu 0.10.0 écrit DIRECTEMENT dans le grain (zéro-copie) : plus de
-    copie par bandes, il ne reste que le commit progressif (validSlices=1..N, quasi gratuit —
-    pattern delay _emit_frame_sliced) qui réveille l'aval slice-aware bande par bande. Commit
-    FINAL garanti (un grain laissé partiel ne serait jamais lisible)."""
+def _publish(w, gi, vw, stage):
+    """Copy the frame drawn in `stage` into the grain `vw` and commit it. Sliced: band k is
+    copied on the THREE planes, then committed (contract: k valid slices ⇔ rows [0, k·sh)
+    written on every plane). The final commit always goes out: a grain left partial is never
+    readable."""
+    if not V_SLICE_H:
+        bobimxl.blit(vw, stage)
+        w.commit(gi)
+        return
+    yrow, crow = WIDTH * _BPS, UV_W * _BPS
     try:
-        for k in range(1, _V_TOTAL_SLICES):
-            w.commit(gi, valid_slices=k)   # réveille l'aval à chaque bande
+        for k in range(_V_TOTAL_SLICES):
+            r0, r1 = k * V_SLICE_H, (k + 1) * V_SLICE_H
+            c0, c1 = r0 // _CH, r1 // _CH
+            for base, a, b in ((0, r0 * yrow, r1 * yrow),
+                               (Y_SIZE, c0 * crow, c1 * crow),
+                               (Y_SIZE + UV_SIZE, c0 * crow, c1 * crow)):
+                bobimxl.blit(vw[base + a:base + b], stage[base + a:base + b])
+            if k + 1 < _V_TOTAL_SLICES:
+                w.commit(gi, valid_slices=k + 1)
     finally:
         w.commit(gi, valid_slices=None)
 
@@ -674,6 +687,18 @@ del _b, _w
 def _blend_region(plane, y0, y1, x0, x1, alpha, cval):
     """plane[y0:y1, x0:x1] ← alpha·cval + (1−alpha)·fond — blend entier exact (÷255 via
     *257>>16, astuce memory-bound multiview) sur une PETITE région (le bbox du compteur)."""
+    if plane.dtype == np.uint8:
+        # 8-bit: same result in uint16, half the memory traffic. x ≤ 255·255 + 128 and
+        # ((x·257) >> 16) == ((x + (x >> 8)) >> 8) for every such x (checked exhaustively).
+        # The counter blend was 3 of the 5.2 ms per frame in uint32.
+        a = alpha.astype(np.uint16)
+        x = a * np.uint16(cval)
+        x += (255 - a) * plane[y0:y1, x0:x1]
+        x += 128
+        x += x >> 8
+        x >>= 8
+        plane[y0:y1, x0:x1] = x
+        return
     bg = plane[y0:y1, x0:x1].astype(np.uint32)
     a = alpha.astype(np.uint32)
     plane[y0:y1, x0:x1] = (((a * cval + (255 - a) * bg + 128) * 257) >> 16).astype(plane.dtype)
@@ -773,10 +798,14 @@ def _render_into(vw, flash, sec, fis, bar_x, yuv_black=None, yuv_white=None,
             if _y1 <= _y0:
                 continue
             _val = _probe_valeur(probe_idx, _bn, _nb)
+            # One row of blocks, then copied down the band: 1 assignment instead of _nb
+            # (8 bands × 32 blocks cost 1.1 ms per frame). The blocks tile [_xa, _xb) exactly.
+            _row = np.empty(_xb - _xa, dtype=Y.dtype)
             for _k in range(_nb):
-                _x0 = _xa + int(_k * (_xb - _xa) / _nb)
-                _x1 = _xa + int((_k + 1) * (_xb - _xa) / _nb)
-                Y[_y0:_y1, _x0:_x1] = 235 if (_val >> (_nb - 1 - _k)) & 1 else 16
+                _x0 = int(_k * (_xb - _xa) / _nb)
+                _x1 = int((_k + 1) * (_xb - _xa) / _nb)
+                _row[_x0:_x1] = 235 if (_val >> (_nb - 1 - _k)) & 1 else 16
+            Y[_y0:_y1, _xa:_xb] = _row
             if _lay != "bords":
                 continue
             # ── DÉCOR (mode bords seulement) — jamais dans la zone lue ────────────────────
@@ -938,7 +967,7 @@ def video_feeder():
     if INTERLACED:
         _wkw["interlace"] = "interlaced_" + FIELD_ORDER
     w = bobimxl.Writer(inst, VIDEO_SHM, WIDTH, HEIGHT, CHROMA, BIT_DEPTH, FPS_NUM, FPS_DEN, **_wkw)
-    _frame = np.empty(V_FRAME_SIZE, dtype=np.uint8) if INTERLACED else None
+    _frame = np.empty(V_FRAME_SIZE, dtype=np.uint8)   # staging frame, drawn before the slot
     _first = 1 if FIELD_ORDER == "bff" else 0
     if SLICE_MODE:
         log("slice_mode %s : sortie %s %s" % ("actif" if V_SLICE_H else "INÉLIGIBLE",
@@ -954,7 +983,7 @@ def video_feeder():
     _clk = time.time if GENLOCK else time.monotonic
     next_t = _grid_next(_clk(), period) if GENLOCK else _clk()
     frame_k = 0
-    win_cnt = 0; win_start = time.time(); win_render_ns = 0
+    win_cnt = 0; win_start = time.time(); win_render_ns = 0; win_publish_ns = 0
     while True:
         if GENLOCK:
             # Coordonnée ET échéance viennent du point unique (bobimxl), sur l'horloge TAI.
@@ -991,8 +1020,8 @@ def video_feeder():
                     "re-ancrage sur la grille" % (_ahead_ns / 1e9), "warning")
                 w._counter = 0
                 frame_k = w.next_index(lookahead=1)
-            bobimxl.sleep_until_tai(w.index_time_ns(frame_k))
-            now = _clk()
+            # The sleep until this slot comes AFTER the drawing (see below): everything the frame
+            # shows is known from frame_k, so it is drawn while waiting.
             # Instant de présentation = celui de L'INDEX où l'image est rangée (cf. _RT_MINUS_TAI_S).
             if _RT_MINUS_TAI_S is not None:
                 next_t = w.index_time_ns(frame_k) / 1e9 + _RT_MINUS_TAI_S
@@ -1029,29 +1058,30 @@ def video_feeder():
             _fr = int((_civ % 1.0) * FPS_NUM / FPS_DEN) % FPS
             tc = (_lt.tm_hour, _lt.tm_min, _lt.tm_sec, _fr)
             tc_txt = "%02d:%02d:%02d:%02d" % tc
+        # DRAWN BEFORE THE SLOT, into `_frame`, then copied into the grain at the slot. Up to
+        # 0.24.9 the frame was drawn in the grain after the wake-up (zero copy): the grain was
+        # complete 5.2 ms after its slot and the sliced commits went out in one burst. The extra
+        # copy costs 0.4 ms at 1080p; the drawing leaves the critical path.
         _t_r0 = time.monotonic_ns()
+        _i = frame_k if GENLOCK else w.next_index()
+        # Interlaced: the probe carries the index of the 1st field (the grain's real coordinate).
+        _render_into(_frame, flash, sec, fis, bar_x, yuv_b, yuv_w, tc_txt=tc_txt,
+                     probe_idx=(2 * _i if INTERLACED else _i))
+        _t_r1 = time.monotonic_ns()
+        if GENLOCK:
+            bobimxl.sleep_until_tai(w.index_time_ns(frame_k))
+            now = _clk()
+        _t_p0 = time.monotonic_ns()
         if INTERLACED:
-            # La trame est rendue hors grain, puis éclatée en deux champs au MÊME instant.
-            # La sonde porte l'index du 1er champ (coordonnée réelle du grain dans le flux).
-            _i = frame_k if GENLOCK else w.next_index()
-            _render_into(_frame, flash, sec, fis, bar_x, yuv_b, yuv_w, tc_txt=tc_txt,
-                         probe_idx=2 * _i)
+            # Deux champs au MÊME instant ; l'entrelacé reste en image entière (règle de la chaîne).
             for _fi, _par in ((2 * _i, _first), (2 * _i + 1, 1 - _first)):
                 _, _gf, _vf = w.open_grain(index=_fi)
                 _write_field(_vf, _frame, _par)
                 w.commit(_gf)
         else:
-            _i, _gi, _vw = w.open_grain(index=(frame_k if GENLOCK else None))
-            # Rendu 0.10.0 DIRECT dans le grain (zéro-copie) : memcpy du fond YUV précalculé +
-            # patchs barre/compteur — plus de conversion RGB→YUV pleine trame par-frame.
-            _render_into(_vw, flash, sec, fis, bar_x, yuv_b, yuv_w, tc_txt=tc_txt,
-                         probe_idx=_i)
-            if V_SLICE_H:
-                # MODE TRANCHE : commit progressif de la trame déjà rendue (bandes 1..N).
-                # Même index de grain, même media_ts, même phase flash/bip — seul le commit change.
-                _commit_sliced(w, _gi)
-            else:
-                w.commit(_gi)
+            _, _gi, _vw = w.open_grain(index=_i)
+            _publish(w, _gi, _vw, _frame)
+        win_publish_ns += time.monotonic_ns() - _t_p0
         # Grain ANC du timecode, au MÊME index que la vidéo (paquet ATC RP 188, RFC 8331).
         # Cosmétique/diagnostic → ne jamais casser la cadence de la mire si l'écriture échoue.
         if tc_on and wa is not None and tc is not None:
@@ -1067,7 +1097,7 @@ def video_feeder():
                 wa.commit(_agi)
             except Exception:
                 pass
-        win_render_ns += time.monotonic_ns() - _t_r0
+        win_render_ns += (_t_r1 - _t_r0) + (time.monotonic_ns() - _t_p0)
         idx += 1
         win_cnt += 1
         _e = time.time() - win_start
@@ -1081,7 +1111,10 @@ def video_feeder():
                 # Aucune attente de cadence/horloge dedans (convention capacité orchestrateur ;
                 # la mire est un générateur : pas de get_slice amont par construction).
                 metrics["own_latency_ms"] = round(win_render_ns / max(1, win_cnt) / 1e6, 2)
-            win_cnt = 0; win_start = time.time(); win_render_ns = 0
+                # publish_ms = slot → last commit: what a reader actually waits for, the drawing
+                # being done before the slot.
+                metrics["publish_ms"] = round(win_publish_ns / max(1, win_cnt) / 1e6, 2)
+            win_cnt = 0; win_start = time.time(); win_render_ns = 0; win_publish_ns = 0
         next_t += period
         if next_t < now:
             next_t = (_grid_next(now, period) if GENLOCK else now + period)

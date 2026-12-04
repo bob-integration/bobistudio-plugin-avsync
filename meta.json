@@ -1,7 +1,14 @@
 {
-  "version": "0.24.9",
-  "date": "2026-11-09",
+  "version": "0.24.10",
+  "date": "2026-12-04",
   "changes": {
+    "Mode tranche réel : bande par bande, image dessinée avant son créneau (0.24.10)": [
+      "Jusqu'à 0.24.9, l'image était dessinée dans le grain au réveil, puis les 30 tranches validées d'un coup : la première bande n'était lisible qu'avec la dernière, 5,2 ms après le créneau (1080p50, mire-dl380-1, mesuré le 2026-12-04). L'aval en tranche n'y gagnait rien.",
+      "L'image est désormais dessinée AVANT son créneau, dans un tampon. Au créneau, chaque bande est copiée sur les trois plans puis validée aussitôt. Mesuré sur mire-dl380-1 (1080p50) : les 30 bandes sont publiées 1,6 ms après le créneau, la dernière comprise, au lieu de 4,1-4,5 ms de dessin AVANT la première en 0.24.9 ; 50 i/s, aucune trame perdue. Coût total (`own_latency_ms`) 5,2 ms, dessin compris.",
+      "Dessin plus court : mélange du compteur en 16 bits au lieu de 32 (8 bits seulement), bandeaux-sonde écrits en une ligne recopiée au lieu de 32 blocs. 4,2 → 2,8 ms par image en 1080p sur le banc hors ligne, image identique octet pour octet (128 cas comparés : 4:2:2 et 4:2:0, 8 et 10 bits, 1080 et 720, deux dispositions de sonde, avec et sans timecode).",
+      "Nouvelle métrique `publish_ms` sur :8080 (créneau → dernier commit). `own_latency_ms` reste le coût total, dessin compris.",
+      "Garde : tests/verif_avsync_tranche.py (mutations burst et late : rc=1). Redéploiement nécessaire."
+    ],
     "Version minimale du cœur déclarée (0.24.9)": [
       "Le manifeste déclare `requires.core_min` = 0.9.14 : l'orchestrateur refuse de l'installer sur un cœur plus ancien et le dit. Valeur = le cœur avec lequel la version précédente a été faite. Rien ne change dans le conteneur : rien à redéployer."
     ],
